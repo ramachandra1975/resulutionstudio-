@@ -1,0 +1,374 @@
+/* Cultural Musings - Resolution Studio (v2)
+   Drop-in module. Add ONE line before </body> of index.culturalmusings.com:
+       <script src="resolution-studio.js" defer></script>
+   Adds a floating "Resolution Studio" button and a full-screen studio, isolated in a Shadow DOM
+   so it cannot alter any existing page, style or script.
+   Also exposes:  CMResolution.open()  CMResolution.close()
+                  CMResolution.upscale(source,{width|scale,amount}) -> Promise<canvas>
+   Open directly with  #resolution  at the end of the page address.
+   v2: full resolution list (720p to 16K), custom sizes, keep-ratio / fit (pad) / fill (crop), tiled rendering. */
+(function () {
+  'use strict';
+  if (window.CMResolution) return;
+  var CAP = 100 * Math.pow(2, 30), MIN_DRIVE = 2 * Math.pow(2, 40), BAND = 64, TW = 2048, LARGE_PX = 40e6, MAX_PX = 140e6, MAX_SIDE = 16384;
+
+  /* ---------------- worker: renders ONE window of the enlarged image ----------------
+     Lanczos-3 resampling, then edge-aware sharpening. A 1 px margin is computed around the
+     window, so neighbouring tiles join without seams. */
+  /* WORKER-START */
+  function workerMain() {
+    self.onmessage = function (e) {
+      var d = e.data, src = d.src, sw = d.sw, sh = d.sh, dw = d.dw, dh = d.dh;
+      var X0 = d.wx, Y0 = d.wy, W = d.ww, H = d.wh, bandH = d.bandH, amount = d.amount, A = 3;
+      function lz(x) { if (x === 0) return 1; if (x <= -A || x >= A) return 0; var p = Math.PI * x; return A * Math.sin(p) * Math.sin(p / A) / (p * p); }
+      function wt(i, sN, dN) {
+        var sc = dN / sN, fs = Math.max(1, 1 / sc), sup = A * fs, c = (i + 0.5) / sc - 0.5;
+        var l = Math.floor(c - sup) + 1, r = Math.floor(c + sup), idx = [], w = [], s = 0, j, k;
+        for (j = l; j <= r; j++) { var v = lz((j - c) / fs); idx.push(Math.min(sN - 1, Math.max(0, j))); w.push(v); s += v; }
+        for (k = 0; k < w.length; k++) w[k] /= s;
+        return { idx: idx, w: w };
+      }
+      var cx0 = Math.max(0, X0 - 1), cx1 = Math.min(dw, X0 + W + 1), iw = cx1 - cx0;
+      var ry0 = Math.max(0, Y0 - 1), ry1 = Math.min(dh, Y0 + H + 1), i, k, x, y, c;
+      var wx = [], wy = [], sr0 = sh, sr1 = -1;
+      for (i = cx0; i < cx1; i++) wx.push(wt(i, sw, dw));
+      for (i = ry0; i < ry1; i++) { var t = wt(i, sh, dh); wy.push(t); for (k = 0; k < t.idx.length; k++) { if (t.idx[k] < sr0) sr0 = t.idx[k]; if (t.idx[k] > sr1) sr1 = t.idx[k]; } }
+      var inter = new Float32Array((sr1 - sr0 + 1) * iw * 3);
+      for (y = sr0; y <= sr1; y++) {
+        for (x = 0; x < iw; x++) {
+          var tx = wx[x], r0 = 0, g0 = 0, b0 = 0;
+          for (k = 0; k < tx.idx.length; k++) { var p = (y * sw + tx.idx[k]) * 4, w = tx.w[k]; r0 += src[p] * w; g0 += src[p + 1] * w; b0 += src[p + 2] * w; }
+          var o = ((y - sr0) * iw + x) * 3; inter[o] = r0; inter[o + 1] = g0; inter[o + 2] = b0;
+        }
+      }
+      var stride = iw * 3, bands = Math.ceil(H / bandH);
+      for (var b = 0; b < bands; b++) {
+        var y0 = Y0 + b * bandH, y1 = Math.min(Y0 + H, y0 + bandH), a0 = Math.max(0, y0 - 1), a1 = Math.min(dh, y1 + 1), rows = a1 - a0;
+        var tmp = new Float32Array(rows * stride);
+        for (var ry = 0; ry < rows; ry++) {
+          var tt = wy[a0 + ry - ry0], off = ry * stride;
+          for (k = 0; k < tt.idx.length; k++) { var base = (tt.idx[k] - sr0) * stride, ww = tt.w[k]; for (i = 0; i < stride; i++) tmp[off + i] += ww * inter[base + i]; }
+        }
+        var out = new Uint8ClampedArray((y1 - y0) * W * 4);
+        for (y = y0; y < y1; y++) {
+          var ty = y - a0, tu = Math.max(0, ty - 1), td = Math.min(rows - 1, ty + 1);
+          for (x = X0; x < X0 + W; x++) {
+            var xc = x - cx0, xl = Math.max(0, xc - 1), xr = Math.min(iw - 1, xc + 1), po = ((y - y0) * W + (x - X0)) * 4;
+            for (c = 0; c < 3; c++) {
+              var v0 = tmp[ty * stride + xc * 3 + c], sum = 0, mn = 1e9, mx = -1e9, rr, cc, q;
+              for (rr = 0; rr < 3; rr++) {
+                var row = rr === 0 ? tu : (rr === 1 ? ty : td);
+                for (cc = 0; cc < 3; cc++) { var xx = cc === 0 ? xl : (cc === 1 ? xc : xr); q = tmp[row * stride + xx * 3 + c]; sum += q; if (q < mn) mn = q; if (q > mx) mx = q; }
+              }
+              var det = v0 - sum / 9, lc = mx - mn, g = (lc - 6) / 34; g = g < 0 ? 0 : (g > 1 ? 1 : g);
+              var res = v0 + amount * g * det * 2.2; if (res < mn - 6) res = mn - 6; if (res > mx + 6) res = mx + 6;
+              out[po + c] = res;
+            }
+            out[po + 3] = 255;
+          }
+        }
+        self.postMessage({ band: b, bands: bands, x: X0, y: y0, w: W, rows: y1 - y0, buf: out.buffer }, [out.buffer]);
+      }
+      self.postMessage({ done: true });
+    };
+  }
+  /* WORKER-END */
+  var wurl = URL.createObjectURL(new Blob(['(' + workerMain.toString() + ')()'], { type: 'text/javascript' }));
+
+  function engine(sd, sw, sh, dw, dh, win, amount, onBand) {
+    return new Promise(function (res) {
+      var wk = new Worker(wurl), copy = new Uint8ClampedArray(sd);
+      wk.onmessage = function (e) { var m = e.data; if (m.done) { wk.terminate(); res(); } else onBand(m); };
+      wk.postMessage({ src: copy, sw: sw, sh: sh, dw: dw, dh: dh, wx: win.wx, wy: win.wy, ww: win.ww, wh: win.wh, bandH: BAND, amount: amount }, [copy.buffer]);
+    });
+  }
+  /* renders a window in column strips of TW px (keeps memory flat at any size) */
+  async function render(sd, sw, sh, dw, dh, win, amount, onBand) {
+    var strips = Math.ceil(win.ww / TW), bands = Math.ceil(win.wh / BAND);
+    for (let s = 0; s < strips; s++) {
+      var x = win.wx + s * TW, w = Math.min(TW, win.wx + win.ww - x);
+      await engine(sd, sw, sh, dw, dh, { wx: x, wy: win.wy, ww: w, wh: win.wh }, amount, function (m) { onBand(m, s, strips, bands); });
+    }
+  }
+  function sharp(img) {
+    var w = img.width, h = img.height, d = img.data, g = new Float32Array(w * h), i, x, y, n = 0, s = 0, s2 = 0;
+    for (i = 0; i < w * h; i++) g[i] = .299 * d[i * 4] + .587 * d[i * 4 + 1] + .114 * d[i * 4 + 2];
+    for (y = 1; y < h - 1; y++) for (x = 1; x < w - 1; x++) { var p = y * w + x, l = g[p - 1] + g[p + 1] + g[p - w] + g[p + w] - 4 * g[p]; s += l; s2 += l * l; n++; }
+    var m = s / n; return s2 / n - m * m;
+  }
+  function fmtB(n) { return n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB' : n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1024).toFixed(0) + ' KB'; }
+
+  /* ---------------- public API (usable by Photo / Word studios) ---------------- */
+  async function upscale(source, o) {
+    o = o || {};
+    var sw = source.naturalWidth || source.videoWidth || source.width, sh = source.naturalHeight || source.videoHeight || source.height;
+    var scale = o.scale || (o.width ? o.width / sw : 2), dw = Math.round(sw * scale), dh = Math.round(sh * scale);
+    var c = document.createElement('canvas'); c.width = sw; c.height = sh; var x = c.getContext('2d'); x.drawImage(source, 0, 0);
+    var out = document.createElement('canvas'); out.width = dw; out.height = dh; var ox = out.getContext('2d');
+    await render(x.getImageData(0, 0, sw, sh).data, sw, sh, dw, dh, { wx: 0, wy: 0, ww: dw, wh: dh }, o.amount == null ? 1.0 : o.amount, function (m) {
+      ox.putImageData(new ImageData(new Uint8ClampedArray(m.buf), m.w, m.rows), m.x, m.y);
+    });
+    return out;
+  }
+
+  /* ---------------- remembered drive handle ---------------- */
+  function idb() { return new Promise(function (r, j) { var q = indexedDB.open('cm-resolution', 1); q.onupgradeneeded = function () { q.result.createObjectStore('kv'); }; q.onsuccess = function () { r(q.result); }; q.onerror = function () { j(q.error); }; }); }
+  function kvGet(k) { return idb().then(function (db) { return new Promise(function (r) { var t = db.transaction('kv').objectStore('kv').get(k); t.onsuccess = function () { r(t.result); }; t.onerror = function () { r(); }; }); }).catch(function () { }); }
+  function kvSet(k, v) { return idb().then(function (db) { return new Promise(function (r) { var t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = r; t.onerror = r; }); }).catch(function () { }); }
+
+  /* ---------------- UI (Shadow DOM) ---------------- */
+  var host = document.createElement('div'); host.id = 'cm-resolution-host';
+  var root = host.attachShadow({ mode: 'open' });
+  root.innerHTML = '<style>' +
+    ':host{all:initial}*{box-sizing:border-box}' +
+    '.fab{position:fixed;right:18px;bottom:18px;z-index:2147483000;font:600 13px "Segoe UI",Calibri,sans-serif;color:#fff;background:linear-gradient(#3a6db5,#1f4e8c);border:1px solid #17396b;border-radius:4px;padding:9px 14px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.3)}' +
+    '.fab:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #e8a317;outline-offset:1px}' +
+    '.ov{position:fixed;inset:0;z-index:2147483001;background:#e6ecf5;display:none;flex-direction:column;font:13px "Segoe UI",Calibri,sans-serif;color:#1b2430}.ov.on{display:flex}' +
+    '.title{background:linear-gradient(#2a5da6,#1b4585);color:#fff;padding:7px 14px;display:flex;justify-content:space-between;align-items:center;font-weight:600}' +
+    '.title button{background:transparent;border:0;color:#fff;font-size:20px;cursor:pointer;line-height:1}' +
+    '.ribbon{display:flex;flex-wrap:wrap;background:linear-gradient(#f7fafe,#dbe6f4);border-bottom:1px solid #9db3d1}' +
+    '.grp{padding:6px 12px 2px;border-right:1px solid #b8c8de;display:flex;flex-direction:column;justify-content:space-between;min-width:110px}' +
+    '.grp .ctl{display:flex;flex-wrap:wrap;gap:6px;align-items:center;min-height:42px}.grp .lbl{font-size:11px;color:#4a5b75;text-align:center;padding:3px 0}' +
+    'button.b,select,label.b,input.n{font:12.5px "Segoe UI",Calibri,sans-serif;background:linear-gradient(#fff,#e3ebf6);border:1px solid #8ea6c8;border-radius:3px;padding:6px 10px;color:#1b2430;cursor:pointer}' +
+    'input.n{width:78px;cursor:text;background:#fff;padding:5px 6px}select:disabled{opacity:.5;cursor:not-allowed}' +
+    'button.b:hover,label.b:hover{background:linear-gradient(#fff6dc,#fbe3a0)}button.b:disabled{opacity:.5;cursor:not-allowed}button.run{background:linear-gradient(#4a8f4f,#2f6b34);color:#fff;border-color:#235227;font-weight:600}' +
+    'input[type=file]{position:absolute;opacity:0;width:1px;height:1px}label.chk{display:flex;gap:5px;align-items:center;font-size:12px}[hidden]{display:none!important}' +
+    '.plan{font-size:12px;color:#1f4e8c;font-weight:600;max-width:230px}.plan.err{color:#a3261b}' +
+    '.stage{flex:1;overflow:auto;background:#cfd8e6;padding:14px;position:relative}.stage.drag{outline:4px dashed #e8a317;outline-offset:-8px}' +
+    '.wrap{position:relative;display:inline-block;background:#fff;box-shadow:0 1px 6px rgba(0,0,0,.35);line-height:0}' +
+    '.wrap canvas{display:block}.wrap .top{position:absolute;left:0;top:0;width:100%;height:100%}' +
+    '.wrap.lg #base{display:none}.wrap.lg .top{position:static;height:auto}' +
+    '.empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;color:#33445e;font-size:15px;line-height:1.6;pointer-events:none}' +
+    '.cmp{display:flex;gap:10px;align-items:center;padding:6px 14px;background:#f1f5fb;border-top:1px solid #9db3d1}.cmp input{flex:1}' +
+    '.bar{height:6px;background:#c7d3e4}.bar i{display:block;height:100%;width:0;background:#e8a317;transition:width .15s}' +
+    '.stat{padding:6px 14px;background:#dbe6f4;border-top:1px solid #9db3d1;font-size:12.5px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}' +
+    '</style>' +
+    '<button class="fab" id="fab" title="Open Resolution Studio">Resolution Studio</button>' +
+    '<div class="ov" id="ov" role="dialog" aria-label="Resolution Studio">' +
+    '<div class="title"><span>Resolution Studio \u2014 720p to 16K without a graphics chip</span><button id="x" aria-label="Close">\u00d7</button></div>' +
+    '<div class="ribbon">' +
+    '<div class="grp"><div class="ctl"><label class="b">Open image<input type="file" id="file" accept="image/*"></label><button class="b" id="paste">Paste</button></div><div class="lbl">Image</div></div>' +
+    '<div class="grp"><div class="ctl"><select id="tgt" aria-label="Target resolution">' +
+    '<optgroup label="Frame sizes"><option value="f:1280x720">720p HD (1280\u00d7720)</option><option value="f:1920x1080">1080p Full HD (1920\u00d71080)</option><option value="f:2048x1080">2K DCI (2048\u00d71080)</option><option value="f:2560x1440">1440p QHD (2560\u00d71440)</option><option value="f:3840x2160" selected>4K UHD (3840\u00d72160)</option><option value="f:4096x2160">4K DCI (4096\u00d72160)</option><option value="f:5120x2880">5K (5120\u00d72880)</option><option value="f:6144x3456">6K (6144\u00d73456)</option><option value="f:7680x4320">8K UHD (7680\u00d74320)</option><option value="f:15360x8640">16K (15360\u00d78640)</option></optgroup>' +
+    '<optgroup label="Scale"><option value="x:2">\u00d72</option><option value="x:3">\u00d73</option><option value="x:4">\u00d74</option><option value="x:6">\u00d76</option><option value="x:8">\u00d78</option></optgroup>' +
+    '<optgroup label="Your own"><option value="custom">Custom size\u2026</option></optgroup></select>' +
+    '<span id="cust" hidden><input class="n" type="number" id="cw" min="16" max="16384" placeholder="width" aria-label="Custom width"> \u00d7 <input class="n" type="number" id="ch" min="16" max="16384" placeholder="height" aria-label="Custom height"></span></div><div class="lbl">Target</div></div>' +
+    '<div class="grp"><div class="ctl"><select id="mode" aria-label="Framing"><option value="keep">Keep ratio</option><option value="fit">Fit in frame (pad)</option><option value="fill">Fill frame (crop)</option></select><select id="pad" aria-label="Padding colour"><option value="black">Black bars</option><option value="white">White bars</option><option value="clear">Transparent</option></select></div><div class="lbl">Framing</div></div>' +
+    '<div class="grp"><div class="ctl"><select id="pre" aria-label="Preset"><option value="1.0">Photograph</option><option value="1.6">Manuscript / text</option><option value="1.9">Line art / diagram</option><option value="0.5">Soft portrait</option></select><input type="range" id="amt" min="0" max="2" step="0.1" value="1" aria-label="Sharpness" style="width:90px"></div><div class="lbl">Enhance</div></div>' +
+    '<div class="grp"><div class="ctl"><button class="b" id="drv">Connect drive</button><button class="b" id="clr" disabled>Clear cache</button><label class="chk"><input type="checkbox" id="tb"> Drive \u2265 2 TB</label></div><div class="lbl" id="drvlbl">Cache drive \u00b7 not connected</div></div>' +
+    '<div class="grp"><div class="ctl"><button class="b run" id="run" disabled>Enhance</button><span class="plan" id="plan"></span></div><div class="lbl">Run \u00b7 planned output</div></div>' +
+    '<div class="grp"><div class="ctl"><button class="b" id="png" disabled>Save PNG</button><button class="b" id="jpg" disabled>Save JPEG</button><button class="b" id="fit">100%</button></div><div class="lbl">Export \u00b7 View</div></div>' +
+    '</div>' +
+    '<div class="stage" id="stage"><div class="wrap" id="wrap" hidden><canvas id="base"></canvas><canvas class="top" id="out"></canvas></div>' +
+    '<div class="empty" id="empty">Drop an image here, paste one, or choose Open image.<br>Then press Enhance.</div></div>' +
+    '<div class="cmp"><span>Plain enlargement</span><input type="range" id="cmp" min="0" max="100" value="50" aria-label="Compare plain and engine"><span>Engine</span></div>' +
+    '<div class="bar"><i id="pb"></i></div>' +
+    '<div class="stat"><span id="st">Ready.</span><span id="cs">Cache: not connected</span></div>' +
+    '</div>';
+  var $ = function (id) { return root.getElementById(id); };
+  var S = { src: null, dir: null, mode: 'none', cached: 0, runs: {}, rootH: null };
+
+  function say(t) { $('st').textContent = t; }
+  function capUI() {
+    $('cs').textContent = S.mode === 'none' ? 'Cache: not connected' : 'Cache: ' + fmtB(S.cached) + ' of 100 GB \u00b7 ' + (S.mode === 'drive' ? 'external drive' : 'browser storage');
+    $('drvlbl').textContent = 'Cache drive \u00b7 ' + (S.mode === 'none' ? 'not connected' : S.mode === 'drive' ? 'connected' : 'browser fallback');
+    $('clr').disabled = S.mode === 'none';
+  }
+
+  /* ---------------- planning the output size ---------------- */
+  function plan() {
+    if (!S.src) return { err: 'Open an image first.' };
+    var sw = S.src.width, sh = S.src.height, t = $('tgt').value, mode = $('mode').value, p = {}, fw, fh, s;
+    if (t.indexOf('x:') === 0) {
+      s = +t.slice(2); mode = 'keep'; p.dw = Math.round(sw * s); p.dh = Math.round(sh * s); fw = p.dw; fh = p.dh;
+    } else {
+      if (t === 'custom') {
+        fw = Math.round(+$('cw').value) || 0; fh = Math.round(+$('ch').value) || 0;
+        if (!fw && !fh) return { err: 'Type a width, a height, or both.' };
+        if (!fw) fw = Math.round(fh * sw / sh); if (!fh) fh = Math.round(fw * sh / sw);
+      } else { var a = t.slice(2).split('x'); fw = +a[0]; fh = +a[1]; }
+      s = mode === 'keep' ? Math.max(fw, fh) / Math.max(sw, sh) : mode === 'fit' ? Math.min(fw / sw, fh / sh) : Math.max(fw / sw, fh / sh);
+      p.dw = Math.round(sw * s); p.dh = Math.round(sh * s);
+      if (mode === 'keep') { fw = p.dw; fh = p.dh; }
+      if (mode === 'fill') { p.dw = Math.max(p.dw, fw); p.dh = Math.max(p.dh, fh); }
+    }
+    if (s <= 1.0001) return { err: 'This image is already at or above that size. Choose a larger target.' };
+    if (fw < 16 || fh < 16 || fw > MAX_SIDE || fh > MAX_SIDE) return { err: 'Each side must be between 16 and ' + MAX_SIDE + ' px.' };
+    if (fw * fh > MAX_PX) return { err: 'That is ' + (fw * fh / 1e6).toFixed(0) + ' MP, more than this browser can hold (limit ' + (MAX_PX / 1e6) + ' MP). Choose a smaller size.' };
+    p.fw = fw; p.fh = fh; p.s = s; p.mode = mode; p.large = fw * fh > LARGE_PX;
+    if (mode === 'fill') { p.wx = Math.floor((p.dw - fw) / 2); p.wy = Math.floor((p.dh - fh) / 2); p.ww = fw; p.wh = fh; p.px = 0; p.py = 0; }
+    else { p.wx = 0; p.wy = 0; p.ww = p.dw; p.wh = p.dh; p.px = Math.floor((fw - p.dw) / 2); p.py = Math.floor((fh - p.dh) / 2); }
+    return p;
+  }
+  function updatePlan() {
+    var t = $('tgt').value, isScale = t.indexOf('x:') === 0;
+    $('cust').hidden = t !== 'custom'; $('mode').disabled = isScale; $('pad').disabled = isScale || $('mode').value !== 'fit';
+    var p = plan(), el = $('plan'); el.className = 'plan' + (p.err ? ' err' : '');
+    el.textContent = p.err ? (S.src ? p.err : '') : p.fw + '\u00d7' + p.fh + ' \u00b7 \u00d7' + p.s.toFixed(2) + ' \u00b7 ' + (p.fw * p.fh / 1e6).toFixed(1) + ' MP' + (p.large ? ' \u00b7 large: no side-by-side' : '');
+    $('run').disabled = !S.src || !!p.err;
+  }
+  ['tgt', 'mode', 'pad', 'cw', 'ch'].forEach(function (id) { $(id).addEventListener('input', updatePlan); $(id).addEventListener('change', updatePlan); });
+
+  /* ---------------- source handling ---------------- */
+  function setSource(img, name) {
+    var long = Math.max(img.width, img.height), s = long > 4096 ? 4096 / long : 1;
+    var c = document.createElement('canvas'); c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); S.src = c; S.name = name || 'image';
+    var b = $('base'); b.width = c.width; b.height = c.height; b.getContext('2d').drawImage(c, 0, 0);
+    var o = $('out'); o.width = c.width; o.height = c.height; o.getContext('2d').clearRect(0, 0, o.width, o.height);
+    $('wrap').className = 'wrap'; $('cmp').disabled = false;
+    $('wrap').hidden = false; $('empty').style.display = 'none'; view(); $('png').disabled = $('jpg').disabled = true;
+    updatePlan(); say(S.name + ' \u00b7 ' + c.width + '\u00d7' + c.height + ' loaded.');
+  }
+  function loadBlob(f) { var im = new Image(); im.onload = function () { setSource(im, f.name); }; im.onerror = function () { say('That file could not be read as an image.'); }; im.src = URL.createObjectURL(f); }
+  $('file').onchange = function (e) { if (e.target.files[0]) loadBlob(e.target.files[0]); };
+  $('paste').onclick = async function () {
+    try { var items = await navigator.clipboard.read(); for (var i = 0; i < items.length; i++) for (var t of items[i].types) if (t.indexOf('image/') === 0) { loadBlob(await items[i].getType(t)); return; } say('No image on the clipboard.'); }
+    catch (e) { say('Press Ctrl+V with this window open to paste an image.'); }
+  };
+  document.addEventListener('paste', function (e) { if (!$('ov').classList.contains('on')) return; var it = (e.clipboardData || {}).items || []; for (var i = 0; i < it.length; i++) if (it[i].type.indexOf('image/') === 0) { loadBlob(it[i].getAsFile()); break; } });
+  var st = $('stage');
+  st.ondragover = function (e) { e.preventDefault(); st.classList.add('drag'); };
+  st.ondragleave = function () { st.classList.remove('drag'); };
+  st.ondrop = function (e) { e.preventDefault(); st.classList.remove('drag'); var f = e.dataTransfer.files[0]; if (f && f.type.indexOf('image/') === 0) loadBlob(f); };
+
+  /* ---------------- view controls ---------------- */
+  var actual = false;
+  function view() {
+    var o = $('out'), w = $('wrap'), b = $('base');
+    w.style.width = actual ? o.width + 'px' : '100%'; b.style.width = '100%'; b.style.height = 'auto';
+    $('fit').textContent = actual ? 'Fit' : '100%';
+  }
+  $('fit').onclick = function () { actual = !actual; view(); };
+  function clip() { $('out').style.clipPath = 'inset(0 ' + (100 - $('cmp').value) + '% 0 0)'; }
+  $('cmp').oninput = clip; clip();
+  $('pre').onchange = function () { $('amt').value = $('pre').value; };
+
+  /* ---------------- cache drive ---------------- */
+  async function initCache(rootH, mode) {
+    S.rootH = rootH; S.mode = mode;
+    S.dir = await rootH.getDirectoryHandle('CM-Upscale-Cache', { create: true });
+    var m = await S.dir.getFileHandle('manifest.json', { create: true }), w = await m.createWritable();
+    await w.write(JSON.stringify({ capBytes: CAP, minDriveBytes: MIN_DRIVE, driveConfirmedByUser: $('tb').checked, updated: new Date().toISOString() }, null, 1)); await w.close();
+    await scan(); capUI();
+  }
+  async function scan() {
+    S.runs = {}; S.cached = 0;
+    for await (var e of S.dir.values()) {
+      if (e.kind !== 'directory') continue; var sz = 0, mt = 0;
+      for await (var f of e.values()) if (f.kind === 'file') { var fl = await f.getFile(); sz += fl.size; if (f.name === 'done.json') mt = fl.lastModified; }
+      S.runs[e.name] = { size: sz, mtime: mt }; S.cached += sz;
+    }
+  }
+  async function makeRoom(need) {
+    if (need > CAP) return false;
+    var names = Object.keys(S.runs).sort(function (a, b) { return S.runs[a].mtime - S.runs[b].mtime; });
+    while (S.cached + need > CAP && names.length) { var n = names.shift(); try { await S.dir.removeEntry(n, { recursive: true }); } catch (e) { } S.cached -= S.runs[n].size; delete S.runs[n]; }
+    return true;
+  }
+  $('drv').onclick = async function () {
+    try {
+      var saved = await kvGet('drive');
+      if (saved && !S.dir && saved.requestPermission && (await saved.requestPermission({ mode: 'readwrite' })) === 'granted') { await initCache(saved, 'drive'); say('Drive reconnected.'); return; }
+      if (window.showDirectoryPicker) {
+        if (!$('tb').checked) { say('Tick \u201cDrive \u2265 2 TB\u201d to confirm, then choose the drive folder.'); return; }
+        var h = await window.showDirectoryPicker({ mode: 'readwrite' }); await kvSet('drive', h); await initCache(h, 'drive'); say('Drive connected. Results will be cached there.');
+      } else if (navigator.storage && navigator.storage.getDirectory) {
+        await initCache(await navigator.storage.getDirectory(), 'opfs'); say('This browser cannot open drive folders; using browser storage. Use desktop Chrome or Edge for the external drive.');
+      } else say('No storage access is available in this browser.');
+    } catch (e) { say('Drive not connected: ' + (e.message || e.name)); }
+  };
+  $('clr').onclick = async function () {
+    if (!S.dir) return; for (var n in S.runs) { try { await S.dir.removeEntry(n, { recursive: true }); } catch (e) { } } S.runs = {}; S.cached = 0; capUI(); say('Cache cleared.');
+  };
+  (async function restore() {
+    var h = await kvGet('drive'); if (!h || !h.queryPermission) return;
+    try { if ((await h.queryPermission({ mode: 'readwrite' })) === 'granted') { await initCache(h, 'drive'); } else { $('drvlbl').textContent = 'Cache drive \u00b7 saved \u2014 click Reconnect drive'; $('drv').textContent = 'Reconnect drive'; } } catch (e) { }
+  })();
+
+  /* ---------------- run ---------------- */
+  function keyOf(c, P, amt) {
+    var d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, h1 = 2166136261, h2 = 374761393;
+    for (var i = 0; i < d.length; i++) { h1 = Math.imul(h1 ^ d[i], 16777619); h2 = Math.imul(h2 + d[i], 2246822519) ^ (h2 >>> 13); }
+    return 'r-' + (h1 >>> 0).toString(16) + (h2 >>> 0).toString(16) + '-' + [P.dw, P.dh, P.wx, P.wy, P.ww, P.wh, Math.round(amt * 10)].join('_');
+  }
+  $('run').onclick = async function () {
+    if (!S.src) return; var btn = $('run'); btn.disabled = true;
+    try {
+      var P = plan(); if (P.err) { say(P.err); return; }
+      var sw = S.src.width, sh = S.src.height, amt = +$('amt').value, fw = P.fw, fh = P.fh;
+      var o = $('out'), base = $('base'), ox, bx = null, padC = $('pad').value;
+      function paint(c) { if (padC !== 'clear') { c.fillStyle = padC === 'white' ? '#fff' : '#000'; c.fillRect(0, 0, fw, fh); } }
+      o.width = fw; o.height = fh; ox = o.getContext('2d'); $('wrap').className = 'wrap' + (P.large ? ' lg' : '');
+      if (!P.large) {
+        base.width = fw; base.height = fh; bx = base.getContext('2d'); if (P.mode === 'fit') paint(bx);
+        bx.imageSmoothingEnabled = true; bx.imageSmoothingQuality = 'high'; bx.drawImage(S.src, P.px - P.wx, P.py - P.wy, P.dw, P.dh); $('cmp').disabled = false;
+      } else { base.width = 1; base.height = 1; $('cmp').value = 100; $('cmp').disabled = true; }
+      if (P.mode === 'fit') paint(ox);
+      view(); clip();
+      var key = keyOf(S.src, P, amt), t0 = performance.now(), strips = Math.ceil(P.ww / TW), bands = Math.ceil(P.wh / BAND), total = strips * bands;
+      var hit = false, runDir = null, stored = 0, tag = '';
+      if (S.dir) { try { runDir = await S.dir.getDirectoryHandle(key); await runDir.getFileHandle('done.json'); hit = true; } catch (e) { runDir = null; } }
+      if (hit) {
+        for (var s = 0; s < strips; s++) {
+          var x = P.wx + s * TW, w = Math.min(TW, P.wx + P.ww - x);
+          for (var b = 0; b < bands; b++) {
+            var rows = Math.min(BAND, P.wh - b * BAND), buf = await (await (await runDir.getFileHandle('s' + s + 'b' + b)).getFile()).arrayBuffer();
+            ox.putImageData(new ImageData(new Uint8ClampedArray(buf), w, rows), P.px + x - P.wx, P.py + b * BAND); $('pb').style.width = ((s * bands + b + 1) / total * 100) + '%';
+          }
+        }
+        var dj = await runDir.getFileHandle('done.json'), w0 = await dj.createWritable(); await w0.write('{"reused":' + Date.now() + '}'); await w0.close();
+        tag = 'reused from drive cache';
+      } else {
+        var chain = Promise.resolve(), okSpace = false, cacheFail = false;
+        if (S.dir) { okSpace = await makeRoom(P.ww * P.wh * 4); if (okSpace) runDir = await S.dir.getDirectoryHandle(key, { create: true }); }
+        await render(S.src.getContext('2d').getImageData(0, 0, sw, sh).data, sw, sh, P.dw, P.dh, P, amt, function (m, si, sn, bn) {
+          ox.putImageData(new ImageData(new Uint8ClampedArray(m.buf), m.w, m.rows), P.px + m.x - P.wx, P.py + m.y - P.wy);
+          var done = si * bn + m.band + 1, el = (performance.now() - t0) / 1000, eta = el / done * (total - done);
+          $('pb').style.width = (done / total * 100) + '%'; say('Enhancing\u2026 ' + Math.round(done / total * 100) + '% \u00b7 about ' + Math.ceil(eta) + ' s left');
+          if (runDir && okSpace) { var nm = 's' + si + 'b' + m.band, bf = m.buf; stored += bf.byteLength; chain = chain.then(async function () { var f = await runDir.getFileHandle(nm, { create: true }), w = await f.createWritable(); await w.write(bf); await w.close(); }).catch(function () { cacheFail = true; }); }
+        });
+        if (runDir && okSpace) {
+          try {
+            await chain; if (cacheFail) throw new Error('write failed');
+            var d = await runDir.getFileHandle('done.json', { create: true }), w1 = await d.createWritable(); await w1.write('{"strips":' + strips + ',"bands":' + bands + '}'); await w1.close();
+            S.runs[key] = { size: stored, mtime: Date.now() }; S.cached += stored; tag = 'stored ' + fmtB(stored) + ' in cache';
+          } catch (ce) {
+            try { await S.dir.removeEntry(key, { recursive: true }); } catch (e2) { }
+            try { await scan(); } catch (e3) { }
+            tag = 'image finished, but the cache is full or unwritable, so it was not stored';
+          }
+        }
+        else tag = S.dir ? 'cache full or too large, not stored' : 'no drive cache';
+      }
+      var ms = performance.now() - t0, line = fw + '\u00d7' + fh + ' in ' + (ms / 1000).toFixed(2) + ' s \u00b7 ' + (fw * fh / 1e6 / (ms / 1000)).toFixed(1) + ' MP/s';
+      if (bx) {
+        var cw = Math.min(1024, fw), ch = Math.min(1024, fh), cx = Math.floor((fw - cw) / 2), cy = Math.floor((fh - ch) / 2);
+        var sb = sharp(bx.getImageData(cx, cy, cw, ch)), se = sharp(ox.getImageData(cx, cy, cw, ch));
+        line += ' \u00b7 detail ' + (se >= sb ? '+' : '') + Math.round((se / sb - 1) * 100) + '% vs plain';
+      }
+      say(line + ' \u00b7 ' + tag); capUI(); $('png').disabled = $('jpg').disabled = false;
+    } catch (e) { say('Run stopped: ' + (e.message || e)); }
+    updatePlan();
+  };
+
+  /* ---------------- export ---------------- */
+  function save(type, ext, q) {
+    $('out').toBlob(function (b) {
+      if (!b) { say('The browser could not encode an image this large. Try JPEG or a smaller size.'); return; }
+      var a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = (S.name || 'image').replace(/\.[^.]+$/, '') + '-' + $('out').width + 'x' + $('out').height + '.' + ext; a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); }, 4000);
+    }, type, q);
+  }
+  $('png').onclick = function () { save('image/png', 'png'); };
+  $('jpg').onclick = function () { save('image/jpeg', 'jpg', .95); };
+
+  /* ---------------- open / close ---------------- */
+  function open() { $('ov').classList.add('on'); $('x').focus(); }
+  function close() { $('ov').classList.remove('on'); }
+  $('fab').onclick = open; $('x').onclick = close;
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') close(); });
+  function mount() { document.body.appendChild(host); updatePlan(); if (location.hash === '#resolution') open(); }
+  if (document.body) mount(); else document.addEventListener('DOMContentLoaded', mount);
+
+  window.CMResolution = { open: open, close: close, upscale: upscale };
+})();
